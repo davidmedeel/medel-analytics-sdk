@@ -9,7 +9,7 @@ use PDO;
 
 /**
  * Compact SQLite (WAL) storage engine with automatic daily roll-up,
- * expired raw-event pruning, and incremental vacuuming.
+ * non-blocking file locking for concurrent safety, and incremental vacuuming.
  */
 final class SqliteStorage
 {
@@ -124,7 +124,6 @@ CREATE INDEX IF NOT EXISTS idx_events_day_name ON events (day, event_name);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events (created_ts);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedupe ON events (dedupe_key) WHERE dedupe_key != '';
 
--- Compact daily historical roll-ups (retained indefinitely at negligible size)
 CREATE TABLE IF NOT EXISTS daily_overview (
     day TEXT PRIMARY KEY,
     unique_visitors INTEGER NOT NULL DEFAULT 0,
@@ -178,10 +177,17 @@ CREATE TABLE IF NOT EXISTS daily_ai_crawlers (
     day TEXT NOT NULL,
     bot_name TEXT NOT NULL,
     hits INTEGER NOT NULL DEFAULT 0,
+    last_path TEXT NOT NULL DEFAULT '/',
     PRIMARY KEY (day, bot_name)
 ) WITHOUT ROWID;
 SQL
         );
+
+        // Safe upgrade for existing v1.0.0 databases missing last_path
+        $cols = $this->pdo->query("PRAGMA table_info(daily_ai_crawlers)")->fetchAll(PDO::FETCH_COLUMN, 1);
+        if (!in_array('last_path', $cols, true)) {
+            $this->pdo->exec("ALTER TABLE daily_ai_crawlers ADD COLUMN last_path TEXT NOT NULL DEFAULT '/'");
+        }
     }
 
     public function getDailySalt(string $dayYmd): string
@@ -202,20 +208,21 @@ SQL
         return (string)$stmt->fetchColumn();
     }
 
-    public function recordAiCrawler(string $dayYmd, string $botName): void
+    public function recordAiCrawler(string $dayYmd, string $botName, string $path = '/'): void
     {
+        $cleanPath = substr($path !== '' ? $path : '/', 0, 255);
         $stmt = $this->pdo->prepare(
-            'INSERT INTO daily_ai_crawlers (day, bot_name, hits) VALUES (?, ?, 1)
-             ON CONFLICT(day, bot_name) DO UPDATE SET hits = hits + 1'
+            'INSERT INTO daily_ai_crawlers (day, bot_name, hits, last_path) VALUES (?, ?, 1, ?)
+             ON CONFLICT(day, bot_name) DO UPDATE SET hits = hits + 1, last_path = excluded.last_path'
         );
-        $stmt->execute([$dayYmd, $botName]);
+        $stmt->execute([$dayYmd, $botName, $cleanPath]);
     }
 
     /**
      * Rolls up raw records older than $retentionDays into compact daily summary tables,
-     * deletes pruned raw rows + stale daily salts, and reclaims free pages via incremental vacuum.
+     * protected by a non-blocking exclusive lock so concurrent writers never collide.
      *
-     * @return array{cutoff_day: string, rolled_days: int, pruned_pageviews: int, pruned_sessions: int, pruned_events: int}
+     * @return array{cutoff_day: string, rolled_days: int, pruned_pageviews: int, pruned_sessions: int, pruned_events: int, skipped_locked?: bool}
      */
     public function runMaintenance(?int $overrideRetentionDays = null): array
     {
@@ -224,141 +231,154 @@ SQL
             ->modify("-{$days} days")
             ->format('Y-m-d');
 
-        $daysStmt = $this->pdo->prepare('SELECT DISTINCT day FROM sessions WHERE day < ? ORDER BY day ASC');
-        $daysStmt->execute([$cutoffDay]);
-        $expiredDays = $daysStmt->fetchAll(PDO::FETCH_COLUMN);
-
-        $rolledDays = 0;
-        $prunedPageviews = 0;
-        $prunedSessions = 0;
-        $prunedEvents = 0;
-
-        $this->pdo->beginTransaction();
-        try {
-            foreach ($expiredDays as $d) {
-                // 1. Overview roll-up
-                $this->pdo->prepare(
-                    'INSERT INTO daily_overview (day, unique_visitors, sessions, engaged_sessions, pageviews, total_engaged_seconds, conversions, revenue)
-                     SELECT ?,
-                            (SELECT COUNT(*) FROM visitors_daily WHERE day = ?),
-                            COUNT(*),
-                            COALESCE(SUM(is_engaged), 0),
-                            COALESCE(SUM(pageviews), 0),
-                            COALESCE(SUM(engaged_seconds), 0),
-                            COALESCE(SUM(conversions), 0),
-                            COALESCE(SUM(revenue), 0)
-                     FROM sessions WHERE day = ?
-                     ON CONFLICT(day) DO UPDATE SET
-                        unique_visitors = excluded.unique_visitors,
-                        sessions = excluded.sessions,
-                        engaged_sessions = excluded.engaged_sessions,
-                        pageviews = excluded.pageviews,
-                        total_engaged_seconds = excluded.total_engaged_seconds,
-                        conversions = excluded.conversions,
-                        revenue = excluded.revenue'
-                )->execute([$d, $d, $d]);
-
-                // 2. Pages roll-up
-                $this->pdo->prepare(
-                    'INSERT INTO daily_pages (day, path, views, uniques, entries, exits)
-                     SELECT p.day,
-                            p.path,
-                            COUNT(*) as views,
-                            COUNT(DISTINCT p.visitor_hash) as uniques,
-                            (SELECT COUNT(*) FROM sessions s WHERE s.day = p.day AND s.entry_path = p.path),
-                            (SELECT COUNT(*) FROM sessions s WHERE s.day = p.day AND s.exit_path = p.path)
-                     FROM pageviews p
-                     WHERE p.day = ?
-                     GROUP BY p.day, p.path
-                     ON CONFLICT(day, path) DO UPDATE SET
-                        views = excluded.views,
-                        uniques = excluded.uniques,
-                        entries = excluded.entries,
-                        exits = excluded.exits'
-                )->execute([$d]);
-
-                // 3. Sources & AI attribution roll-up
-                $this->pdo->prepare(
-                    'INSERT INTO daily_sources (day, channel, source, sessions, engaged_sessions, conversions, revenue)
-                     SELECT day, channel, source, COUNT(*), COALESCE(SUM(is_engaged), 0), COALESCE(SUM(conversions), 0), COALESCE(SUM(revenue), 0)
-                     FROM sessions WHERE day = ?
-                     GROUP BY day, channel, source
-                     ON CONFLICT(day, channel, source) DO UPDATE SET
-                        sessions = excluded.sessions,
-                        engaged_sessions = excluded.engaged_sessions,
-                        conversions = excluded.conversions,
-                        revenue = excluded.revenue'
-                )->execute([$d]);
-
-                // 4. Geo & tech roll-up
-                foreach (['country', 'device_type', 'browser', 'os'] as $dim) {
-                    $this->pdo->prepare(
-                        "INSERT INTO daily_geo_tech (day, dimension, val, sessions)
-                         SELECT day, ?, {$dim}, COUNT(*)
-                         FROM sessions WHERE day = ?
-                         GROUP BY day, {$dim}
-                         ON CONFLICT(day, dimension, val) DO UPDATE SET sessions = excluded.sessions"
-                    )->execute([$dim, $d]);
-                }
-
-                // 5. Events roll-up
-                $this->pdo->prepare(
-                    'INSERT INTO daily_events (day, event_name, total_count, unique_sessions, total_value)
-                     SELECT day, event_name, COUNT(*), COUNT(DISTINCT COALESCE(session_id, id)), COALESCE(SUM(event_value), 0)
-                     FROM events WHERE day = ?
-                     GROUP BY day, event_name
-                     ON CONFLICT(day, event_name) DO UPDATE SET
-                        total_count = excluded.total_count,
-                        unique_sessions = excluded.unique_sessions,
-                        total_value = excluded.total_value'
-                )->execute([$d]);
-
-                $rolledDays++;
+        $lockPath = $this->config->dbPath . '.maintenance.lock';
+        $lockFp = @fopen($lockPath, 'c');
+        if ($lockFp === false || !@flock($lockFp, LOCK_EX | LOCK_NB)) {
+            if (is_resource($lockFp)) {
+                @fclose($lockFp);
             }
-
-            // Delete pruned raw rows strictly older than cutoffDay
-            $stmtDelPv = $this->pdo->prepare('DELETE FROM pageviews WHERE day < ?');
-            $stmtDelPv->execute([$cutoffDay]);
-            $prunedPageviews = $stmtDelPv->rowCount();
-
-            $stmtDelEv = $this->pdo->prepare('DELETE FROM events WHERE day < ?');
-            $stmtDelEv->execute([$cutoffDay]);
-            $prunedEvents = $stmtDelEv->rowCount();
-
-            $stmtDelSess = $this->pdo->prepare('DELETE FROM sessions WHERE day < ?');
-            $stmtDelSess->execute([$cutoffDay]);
-            $prunedSessions = $stmtDelSess->rowCount();
-
-            $this->pdo->prepare('DELETE FROM visitors_daily WHERE day < ?')->execute([$cutoffDay]);
-
-            // Prune expired daily salts (> 7 days old)
-            $saltCutoff = 'salt_' . (new \DateTimeImmutable('now', new \DateTimeZone($this->config->timezone)))
-                ->modify('-7 days')->format('Y-m-d');
-            $this->pdo->prepare("DELETE FROM meta WHERE k LIKE 'salt_%' AND k < ?")->execute([$saltCutoff]);
-
-            $this->pdo->prepare(
-                "INSERT INTO meta (k, v) VALUES ('last_maintenance_at', ?)
-                 ON CONFLICT(k) DO UPDATE SET v = excluded.v"
-            )->execute([(new \DateTimeImmutable('now', new \DateTimeZone($this->config->timezone)))->format('c')]);
-
-            $this->pdo->commit();
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
+            return [
+                'cutoff_day' => $cutoffDay,
+                'rolled_days' => 0,
+                'pruned_pageviews' => 0,
+                'pruned_sessions' => 0,
+                'pruned_events' => 0,
+                'skipped_locked' => true,
+            ];
         }
 
-        // Reclaim freed SQLite pages without locking writes long
-        $this->pdo->exec('PRAGMA incremental_vacuum(500);');
+        try {
+            $daysStmt = $this->pdo->prepare('SELECT DISTINCT day FROM sessions WHERE day < ? ORDER BY day ASC');
+            $daysStmt->execute([$cutoffDay]);
+            $expiredDays = $daysStmt->fetchAll(PDO::FETCH_COLUMN);
 
-        return [
-            'cutoff_day' => $cutoffDay,
-            'rolled_days' => $rolledDays,
-            'pruned_pageviews' => $prunedPageviews,
-            'pruned_sessions' => $prunedSessions,
-            'pruned_events' => $prunedEvents,
-        ];
+            $rolledDays = 0;
+            $prunedPageviews = 0;
+            $prunedSessions = 0;
+            $prunedEvents = 0;
+
+            $this->pdo->beginTransaction();
+            try {
+                foreach ($expiredDays as $d) {
+                    $this->pdo->prepare(
+                        'INSERT INTO daily_overview (day, unique_visitors, sessions, engaged_sessions, pageviews, total_engaged_seconds, conversions, revenue)
+                         SELECT ?,
+                                (SELECT COUNT(*) FROM visitors_daily WHERE day = ?),
+                                COUNT(*),
+                                COALESCE(SUM(is_engaged), 0),
+                                COALESCE(SUM(pageviews), 0),
+                                COALESCE(SUM(engaged_seconds), 0),
+                                COALESCE(SUM(conversions), 0),
+                                COALESCE(SUM(revenue), 0)
+                         FROM sessions WHERE day = ?
+                         ON CONFLICT(day) DO UPDATE SET
+                            unique_visitors = excluded.unique_visitors,
+                            sessions = excluded.sessions,
+                            engaged_sessions = excluded.engaged_sessions,
+                            pageviews = excluded.pageviews,
+                            total_engaged_seconds = excluded.total_engaged_seconds,
+                            conversions = excluded.conversions,
+                            revenue = excluded.revenue'
+                    )->execute([$d, $d, $d]);
+
+                    $this->pdo->prepare(
+                        'INSERT INTO daily_pages (day, path, views, uniques, entries, exits)
+                         SELECT p.day,
+                                p.path,
+                                COUNT(*) as views,
+                                COUNT(DISTINCT p.visitor_hash) as uniques,
+                                (SELECT COUNT(*) FROM sessions s WHERE s.day = p.day AND s.entry_path = p.path),
+                                (SELECT COUNT(*) FROM sessions s WHERE s.day = p.day AND s.exit_path = p.path)
+                         FROM pageviews p
+                         WHERE p.day = ?
+                         GROUP BY p.day, p.path
+                         ON CONFLICT(day, path) DO UPDATE SET
+                            views = excluded.views,
+                            uniques = excluded.uniques,
+                            entries = excluded.entries,
+                            exits = excluded.exits'
+                    )->execute([$d]);
+
+                    $this->pdo->prepare(
+                        'INSERT INTO daily_sources (day, channel, source, sessions, engaged_sessions, conversions, revenue)
+                         SELECT day, channel, source, COUNT(*), COALESCE(SUM(is_engaged), 0), COALESCE(SUM(conversions), 0), COALESCE(SUM(revenue), 0)
+                         FROM sessions WHERE day = ?
+                         GROUP BY day, channel, source
+                         ON CONFLICT(day, channel, source) DO UPDATE SET
+                            sessions = excluded.sessions,
+                            engaged_sessions = excluded.engaged_sessions,
+                            conversions = excluded.conversions,
+                            revenue = excluded.revenue'
+                    )->execute([$d]);
+
+                    foreach (['country', 'device_type', 'browser', 'os'] as $dim) {
+                        $this->pdo->prepare(
+                            "INSERT INTO daily_geo_tech (day, dimension, val, sessions)
+                             SELECT day, ?, {$dim}, COUNT(*)
+                             FROM sessions WHERE day = ?
+                             GROUP BY day, {$dim}
+                             ON CONFLICT(day, dimension, val) DO UPDATE SET sessions = excluded.sessions"
+                        )->execute([$dim, $d]);
+                    }
+
+                    $this->pdo->prepare(
+                        'INSERT INTO daily_events (day, event_name, total_count, unique_sessions, total_value)
+                         SELECT day, event_name, COUNT(*), COUNT(DISTINCT COALESCE(session_id, id)), COALESCE(SUM(event_value), 0)
+                         FROM events WHERE day = ?
+                         GROUP BY day, event_name
+                         ON CONFLICT(day, event_name) DO UPDATE SET
+                            total_count = excluded.total_count,
+                            unique_sessions = excluded.unique_sessions,
+                            total_value = excluded.total_value'
+                    )->execute([$d]);
+
+                    $rolledDays++;
+                }
+
+                $stmtDelPv = $this->pdo->prepare('DELETE FROM pageviews WHERE day < ?');
+                $stmtDelPv->execute([$cutoffDay]);
+                $prunedPageviews = $stmtDelPv->rowCount();
+
+                $stmtDelEv = $this->pdo->prepare('DELETE FROM events WHERE day < ?');
+                $stmtDelEv->execute([$cutoffDay]);
+                $prunedEvents = $stmtDelEv->rowCount();
+
+                $stmtDelSess = $this->pdo->prepare('DELETE FROM sessions WHERE day < ?');
+                $stmtDelSess->execute([$cutoffDay]);
+                $prunedSessions = $stmtDelSess->rowCount();
+
+                $this->pdo->prepare('DELETE FROM visitors_daily WHERE day < ?')->execute([$cutoffDay]);
+
+                $saltCutoff = 'salt_' . (new \DateTimeImmutable('now', new \DateTimeZone($this->config->timezone)))
+                    ->modify('-7 days')->format('Y-m-d');
+                $this->pdo->prepare("DELETE FROM meta WHERE k LIKE 'salt_%' AND k < ?")->execute([$saltCutoff]);
+
+                $this->pdo->prepare(
+                    "INSERT INTO meta (k, v) VALUES ('last_maintenance_at', ?)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+                )->execute([(new \DateTimeImmutable('now', new \DateTimeZone($this->config->timezone)))->format('c')]);
+
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                if ($this->pdo->inTransaction()) {
+                    $this->pdo->rollBack();
+                }
+                throw $e;
+            }
+
+            $this->pdo->exec('PRAGMA incremental_vacuum(500);');
+
+            return [
+                'cutoff_day' => $cutoffDay,
+                'rolled_days' => $rolledDays,
+                'pruned_pageviews' => $prunedPageviews,
+                'pruned_sessions' => $prunedSessions,
+                'pruned_events' => $prunedEvents,
+            ];
+        } finally {
+            @flock($lockFp, LOCK_UN);
+            @fclose($lockFp);
+        }
     }
 
     public function getStorageStats(): array

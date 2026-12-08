@@ -12,17 +12,15 @@ use PDO;
  */
 final class MedelAnalytics
 {
-    public const VERSION = '1.0.0';
+    public const VERSION = '1.1.0';
 
     private Config $config;
-    private SqliteStorage $storage;
-    private ReportEngine $reports;
+    private ?SqliteStorage $storage = null;
+    private ?ReportEngine $reports = null;
 
     public function __construct(array|Config $config = [])
     {
         $this->config = $config instanceof Config ? $config : new Config($config);
-        $this->storage = new SqliteStorage($this->config);
-        $this->reports = new ReportEngine($this->config, $this->storage);
     }
 
     public function config(): Config
@@ -30,16 +28,95 @@ final class MedelAnalytics
         return $this->config;
     }
 
+    private function storage(): SqliteStorage
+    {
+        if ($this->storage === null) {
+            $this->storage = new SqliteStorage($this->config);
+        }
+        return $this->storage;
+    }
+
     public function reports(): ReportEngine
     {
+        if ($this->reports === null) {
+            $this->reports = new ReportEngine($this->config, $this->storage());
+        }
         return $this->reports;
+    }
+
+    /**
+     * Ultra-lightweight server-side AI crawler detector.
+     * For human visitors, inspects User-Agent in memory and returns null WITHOUT opening SQLite.
+     */
+    public function trackServerBotIfApplicable(?array $server = null): ?string
+    {
+        $srv = $server ?? $_SERVER;
+        $ua = trim((string)($srv['HTTP_USER_AGENT'] ?? ''));
+        if ($ua === '') {
+            return null;
+        }
+
+        $aiBot = BotDetector::detectAiCrawler($ua);
+        if ($aiBot === null) {
+            return null;
+        }
+
+        $path = $this->normalizePath((string)($srv['REQUEST_URI'] ?? '/'));
+        foreach ($this->config->excludedPathPrefixes as $prefix) {
+            if ($prefix !== '' && str_starts_with($path, $prefix)) {
+                return null;
+            }
+        }
+
+        $tz = new \DateTimeZone($this->config->timezone);
+        $day = (new \DateTimeImmutable('now', $tz))->format('Y-m-d');
+        $this->storage()->recordAiCrawler($day, $aiBot, $path);
+
+        return $aiBot;
+    }
+
+    /**
+     * Resolves the current visitor's analytics context (visitor_hash, active session_id, source, channel)
+     * so payment gateways / webhooks can store and re-inject exact origin attribution.
+     *
+     * @return array{visitor_hash: string, session_id: ?int, source: string, channel: string}
+     */
+    public function getAttributionContext(?array $server = null, ?array $cookies = null): array
+    {
+        $srv = $server ?? $_SERVER;
+        $cks = $cookies ?? $_COOKIE;
+
+        $tz = new \DateTimeZone($this->config->timezone);
+        $now = time();
+        $day = (new \DateTimeImmutable('@' . $now))->setTimezone($tz)->format('Y-m-d');
+
+        $ip = PrivacyIdentity::resolveClientIp($srv);
+        $ua = (string)($srv['HTTP_USER_AGENT'] ?? '');
+        $dailySalt = $this->storage()->getDailySalt($day);
+        $visitorHash = PrivacyIdentity::resolveVisitorHash($this->config, $ip, $ua, $day, $dailySalt, $cks);
+
+        $pdo = $this->storage()->pdo();
+        $stmt = $pdo->prepare(
+            'SELECT id, source, channel FROM sessions
+             WHERE visitor_hash = ?
+             ORDER BY last_seen_ts DESC LIMIT 1'
+        );
+        $stmt->execute([$visitorHash]);
+        $sess = $stmt->fetch();
+
+        return [
+            'visitor_hash' => $visitorHash,
+            'session_id' => $sess ? (int)$sess['id'] : null,
+            'source' => (string)($sess['source'] ?? 'Direct'),
+            'channel' => (string)($sess['channel'] ?? 'Direct'),
+        ];
     }
 
     /**
      * Records a page view with bot filtering, rapid double-fire deduplication,
      * unique daily visitor enforcement, and GA4-style session grouping.
      */
-    public function trackPageView(array $payload = [], ?array $server = null, ?array $cookies = null): array
+    public function trackPageView(array $payload = [], ?array $server = null, ?array $cookies = null, bool $runMaintenanceNow = true): array
     {
         $srv = $server ?? $_SERVER;
         $cks = $cookies ?? $_COOKIE;
@@ -61,14 +138,6 @@ final class MedelAnalytics
             return ['tracked' => false, 'reason' => 'excluded_ip'];
         }
 
-        if ($this->config->ignoreBots && BotDetector::isBot($userAgent)) {
-            $aiBot = BotDetector::detectAiCrawler($userAgent);
-            if ($aiBot !== null) {
-                $this->storage->recordAiCrawler($day, $aiBot);
-            }
-            return ['tracked' => false, 'reason' => 'bot', 'ai_crawler' => $aiBot];
-        }
-
         $rawUrl = (string)($payload['url'] ?? ($srv['REQUEST_URI'] ?? '/'));
         $path = $this->normalizePath($rawUrl);
 
@@ -78,19 +147,37 @@ final class MedelAnalytics
             }
         }
 
-        $dailySalt = $this->storage->getDailySalt($day);
-        $visitorHash = (string)($payload['visitor_hash'] ?? PrivacyIdentity::resolveVisitorHash(
-            $this->config,
-            $ip,
-            $userAgent,
-            $day,
-            $dailySalt,
-            $cks
-        ));
+        if ($this->config->ignoreBots && BotDetector::isBot($userAgent)) {
+            $aiBot = BotDetector::detectAiCrawler($userAgent);
+            if ($aiBot !== null) {
+                $this->storage()->recordAiCrawler($day, $aiBot, $path);
+            }
+            return ['tracked' => false, 'reason' => 'bot', 'ai_crawler' => $aiBot];
+        }
 
-        $pdo = $this->storage->pdo();
+        $dailySalt = $this->storage()->getDailySalt($day);
+        if (isset($payload['visitor_hash'])) {
+            $visitorHash = (string)$payload['visitor_hash'];
+            $issuedCookieToken = null;
+        } else {
+            $identity = PrivacyIdentity::resolveVisitorIdentity($this->config, $ip, $userAgent, $day, $dailySalt, $cks);
+            $visitorHash = $identity['visitor_hash'];
+            $issuedCookieToken = $identity['issued_cookie_token'];
+        }
 
-        // Deduplicate rapid accidental double-fires on the exact same page
+        if ($issuedCookieToken !== null && !headers_sent()) {
+            $isSecure = (!empty($srv['HTTPS']) && $srv['HTTPS'] !== 'off') || ((int)($srv['SERVER_PORT'] ?? 80) === 443);
+            setcookie(PrivacyIdentity::COOKIE_NAME, $issuedCookieToken, [
+                'expires' => $now + ($this->config->cookieTtlDays * 86400),
+                'path' => '/',
+                'secure' => $isSecure,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]);
+        }
+
+        $pdo = $this->storage()->pdo();
+
         if ($this->config->dedupeSeconds > 0) {
             $dupStmt = $pdo->prepare(
                 'SELECT id, session_id FROM pageviews
@@ -117,25 +204,22 @@ final class MedelAnalytics
 
         $pdo->beginTransaction();
         try {
-            // Unique visitor daily deduplication
             $pdo->prepare(
                 'INSERT OR IGNORE INTO visitors_daily (day, visitor_hash, first_seen_ts) VALUES (?, ?, ?)'
             )->execute([$day, $visitorHash, $now]);
 
-            // Look up active session within sliding TTL window
             $ttlCutoff = $now - ($this->config->sessionTtlMinutes * 60);
             $sessStmt = $pdo->prepare(
                 'SELECT id, pageviews, source, channel FROM sessions
-                 WHERE visitor_hash = ? AND day = ? AND last_seen_ts >= ?
+                 WHERE visitor_hash = ? AND last_seen_ts >= ?
                  ORDER BY last_seen_ts DESC LIMIT 1'
             );
-            $sessStmt->execute([$visitorHash, $day, $ttlCutoff]);
+            $sessStmt->execute([$visitorHash, $ttlCutoff]);
             $activeSession = $sessStmt->fetch();
 
             if ($activeSession) {
                 $sessionId = (int)$activeSession['id'];
                 $newPvCount = (int)$activeSession['pageviews'] + 1;
-                // Preserve initial session source unless current hit brings explicit external/UTM attribution while session was Direct
                 $updateSource = ($activeSession['source'] === 'Direct' && $attribution['source'] !== 'Direct');
 
                 if ($updateSource) {
@@ -184,7 +268,9 @@ final class MedelAnalytics
             throw $e;
         }
 
-        $this->maybeRunProbabilisticMaintenance();
+        if ($runMaintenanceNow) {
+            $this->maybeRunProbabilisticMaintenance();
+        }
 
         return [
             'tracked' => true,
@@ -196,9 +282,6 @@ final class MedelAnalytics
         ];
     }
 
-    /**
-     * Updates active engagement duration and scroll depth (marks GA4-style engaged session).
-     */
     public function trackHeartbeat(array $payload = [], ?array $server = null, ?array $cookies = null): bool
     {
         $srv = $server ?? $_SERVER;
@@ -213,7 +296,7 @@ final class MedelAnalytics
         $tz = new \DateTimeZone($this->config->timezone);
         $day = (new \DateTimeImmutable('@' . $now))->setTimezone($tz)->format('Y-m-d');
         $ip = (string)($payload['ip'] ?? PrivacyIdentity::resolveClientIp($srv));
-        $dailySalt = $this->storage->getDailySalt($day);
+        $dailySalt = $this->storage()->getDailySalt($day);
         $visitorHash = (string)($payload['visitor_hash'] ?? PrivacyIdentity::resolveVisitorHash(
             $this->config,
             $ip,
@@ -226,13 +309,13 @@ final class MedelAnalytics
         $addSeconds = max(0, min(1800, (int)($payload['engaged_seconds'] ?? 0)));
         $scrollDepth = max(0, min(100, (int)($payload['scroll_depth'] ?? 0)));
 
-        $pdo = $this->storage->pdo();
+        $pdo = $this->storage()->pdo();
         $stmt = $pdo->prepare(
             'SELECT id, engaged_seconds, max_scroll, pageviews, conversions FROM sessions
-             WHERE visitor_hash = ? AND day = ?
+             WHERE visitor_hash = ?
              ORDER BY last_seen_ts DESC LIMIT 1'
         );
-        $stmt->execute([$visitorHash, $day]);
+        $stmt->execute([$visitorHash]);
         $sess = $stmt->fetch();
 
         if (!$sess) {
@@ -252,10 +335,6 @@ final class MedelAnalytics
         return true;
     }
 
-    /**
-     * Tracks custom or e-commerce events (view_item, add_to_cart, begin_checkout, purchase, etc.).
-     * Supports optional `dedupe_key` (e.g. `order:123`) so webhooks/reloads never double-count conversions.
-     */
     public function trackEvent(string $eventName, array $params = [], ?array $server = null, ?array $cookies = null): array
     {
         $srv = $server ?? $_SERVER;
@@ -276,7 +355,7 @@ final class MedelAnalytics
         $tz = new \DateTimeZone($this->config->timezone);
         $day = (new \DateTimeImmutable('@' . $now))->setTimezone($tz)->format('Y-m-d');
         $ip = (string)($params['ip'] ?? PrivacyIdentity::resolveClientIp($srv));
-        $dailySalt = $this->storage->getDailySalt($day);
+        $dailySalt = $this->storage()->getDailySalt($day);
         $visitorHash = (string)($params['visitor_hash'] ?? PrivacyIdentity::resolveVisitorHash(
             $this->config,
             $ip,
@@ -286,7 +365,7 @@ final class MedelAnalytics
             $cks
         ));
 
-        $pdo = $this->storage->pdo();
+        $pdo = $this->storage()->pdo();
         $dedupeKey = trim((string)($params['dedupe_key'] ?? ''));
         if ($dedupeKey !== '') {
             $chk = $pdo->prepare('SELECT id FROM events WHERE dedupe_key = ? LIMIT 1');
@@ -304,22 +383,25 @@ final class MedelAnalytics
             ? (string)json_encode($params['metadata'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
             : '';
 
-        // Link to existing session by explicit session_id or latest visitor session
-        $sessionId = isset($params['session_id']) ? (int)$params['session_id'] : null;
+        $sessionId = isset($params['session_id']) && $params['session_id'] !== '' ? (int)$params['session_id'] : null;
         $session = null;
         if ($sessionId) {
-            $sStmt = $pdo->prepare('SELECT id, source, channel FROM sessions WHERE id = ? LIMIT 1');
+            $sStmt = $pdo->prepare('SELECT id, source, channel, visitor_hash FROM sessions WHERE id = ? LIMIT 1');
             $sStmt->execute([$sessionId]);
             $session = $sStmt->fetch();
-        } else {
-            $sStmt = $pdo->prepare('SELECT id, source, channel FROM sessions WHERE visitor_hash = ? AND day = ? ORDER BY last_seen_ts DESC LIMIT 1');
-            $sStmt->execute([$visitorHash, $day]);
+        }
+        if (!$session) {
+            $sStmt = $pdo->prepare('SELECT id, source, channel, visitor_hash FROM sessions WHERE visitor_hash = ? ORDER BY last_seen_ts DESC LIMIT 1');
+            $sStmt->execute([$visitorHash]);
             $session = $sStmt->fetch();
         }
 
         $source = (string)($params['source'] ?? ($session['source'] ?? 'Direct'));
         $channel = (string)($params['channel'] ?? ($session['channel'] ?? 'Direct'));
         $resolvedSessionId = $session ? (int)$session['id'] : null;
+        if ($session && !empty($session['visitor_hash'])) {
+            $visitorHash = (string)$session['visitor_hash'];
+        }
 
         $pdo->beginTransaction();
         try {
@@ -363,7 +445,8 @@ final class MedelAnalytics
     }
 
     /**
-     * Convenience drop-in HTTP JSON handler for `medel-analytics.js` beacon requests.
+     * Drop-in HTTP JSON handler: flushes response to client BEFORE running async maintenance
+     * via fastcgi_finish_request() so visitors experience zero latency.
      */
     public function handleHttpBeacon(): void
     {
@@ -382,44 +465,53 @@ final class MedelAnalytics
         }
 
         $type = (string)($data['type'] ?? 'pageview');
+        $runPostResponseMaint = false;
+
         if ($type === 'heartbeat') {
             $ok = $this->trackHeartbeat($data);
             echo json_encode(['success' => $ok]);
-            return;
-        }
-
-        if ($type === 'event') {
+        } elseif ($type === 'event') {
             $name = (string)($data['name'] ?? '');
             $res = $this->trackEvent($name, $data);
             echo json_encode(['success' => true] + $res);
-            return;
+        } else {
+            $res = $this->trackPageView($data, null, null, false);
+            $runPostResponseMaint = !empty($res['tracked']);
+            echo json_encode(['success' => true] + $res);
         }
 
-        $res = $this->trackPageView($data);
-        echo json_encode(['success' => true] + $res);
+        if ($runPostResponseMaint) {
+            if (function_exists('fastcgi_finish_request')) {
+                @fastcgi_finish_request();
+            } elseif (ob_get_level() > 0) {
+                @ob_end_flush();
+                @flush();
+            }
+            $this->maybeRunProbabilisticMaintenance();
+        }
     }
 
     public function getFullDashboard(string $fromDay, string $toDay): array
     {
         return [
-            'realtime' => $this->reports->getRealtime(5),
-            'overview' => $this->reports->getOverview($fromDay, $toDay),
-            'acquisition' => $this->reports->getChannelsAndSources($fromDay, $toDay, 25),
-            'pages' => $this->reports->getTopPages($fromDay, $toDay, 25),
-            'geo_tech' => $this->reports->getGeographyAndTech($fromDay, $toDay, 15),
-            'events_funnel' => $this->reports->getEventsAndFunnel($fromDay, $toDay),
-            'storage' => $this->storage->getStorageStats(),
+            'realtime' => $this->reports()->getRealtime(5),
+            'overview' => $this->reports()->getOverview($fromDay, $toDay),
+            'acquisition' => $this->reports()->getChannelsAndSources($fromDay, $toDay, 25),
+            'pages' => $this->reports()->getTopPages($fromDay, $toDay, 25),
+            'geo_tech' => $this->reports()->getGeographyAndTech($fromDay, $toDay, 15),
+            'events_funnel' => $this->reports()->getEventsAndFunnel($fromDay, $toDay),
+            'storage' => $this->storage()->getStorageStats(),
         ];
     }
 
     public function runMaintenance(?int $overrideRetentionDays = null): array
     {
-        return $this->storage->runMaintenance($overrideRetentionDays);
+        return $this->storage()->runMaintenance($overrideRetentionDays);
     }
 
     public function getStorageStats(): array
     {
-        return $this->storage->getStorageStats();
+        return $this->storage()->getStorageStats();
     }
 
     private function normalizePath(string $url): string
@@ -442,7 +534,7 @@ final class MedelAnalytics
         }
         if (random_int(1, 100) <= $prob) {
             try {
-                $this->storage->runMaintenance();
+                $this->storage()->runMaintenance();
             } catch (\Throwable $e) {
                 // Non-blocking best-effort background cleanup
             }

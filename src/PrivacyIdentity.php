@@ -5,24 +5,31 @@ declare(strict_types=1);
 namespace Medel\Analytics;
 
 /**
- * Generates privacy-first, non-repeating daily visitor and session hashes
- * without requiring cookies or storing raw IP addresses.
+ * Generates privacy-first, non-repeating daily visitor hashes (zero cookies)
+ * or optional first-party cookie tokens for multi-day retention when consent is obtained.
  */
 final class PrivacyIdentity
 {
     public const COOKIE_NAME = '_medel_vid';
 
     /**
-     * Resolves an anonymized visitor hash that stays identical for the same visitor
-     * across pageviews on a given day, preventing duplicate unique visitor inflation.
+     * Resolves visitor hash plus whether a new cookie token was issued (in MODE_COOKIE).
+     *
+     * @return array{visitor_hash: string, issued_cookie_token: ?string}
      */
-    public static function resolveVisitorHash(Config $config, string $ip, string $userAgent, string $dayYmd, string $dailySalt, array $cookies = []): string
+    public static function resolveVisitorIdentity(Config $config, string $ip, string $userAgent, string $dayYmd, string $dailySalt, array $cookies = []): array
     {
         if ($config->trackingMode === Config::MODE_COOKIE) {
             $token = trim((string)($cookies[self::COOKIE_NAME] ?? ''));
-            if ($token !== '' && preg_match('/^[a-f0-9]{32,64}$/i', $token)) {
-                return hash_hmac('sha256', 'cookie:' . $token, $config->secretSalt);
+            $issuedToken = null;
+            if ($token === '' || !preg_match('/^[a-f0-9]{32,64}$/i', $token)) {
+                $token = bin2hex(random_bytes(16));
+                $issuedToken = $token;
             }
+            return [
+                'visitor_hash' => hash_hmac('sha256', 'cookie:' . $token, $config->secretSalt),
+                'issued_cookie_token' => $issuedToken,
+            ];
         }
 
         // Privacy-first daily rotating HMAC: zero cookies, zero stored PII
@@ -34,7 +41,15 @@ final class PrivacyIdentity
             $dailySalt,
         ]);
 
-        return hash_hmac('sha256', $fingerprint, $config->secretSalt);
+        return [
+            'visitor_hash' => hash_hmac('sha256', $fingerprint, $config->secretSalt),
+            'issued_cookie_token' => null,
+        ];
+    }
+
+    public static function resolveVisitorHash(Config $config, string $ip, string $userAgent, string $dayYmd, string $dailySalt, array $cookies = []): string
+    {
+        return self::resolveVisitorIdentity($config, $ip, $userAgent, $dayYmd, $dailySalt, $cookies)['visitor_hash'];
     }
 
     /**

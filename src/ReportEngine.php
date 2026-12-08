@@ -353,7 +353,7 @@ SQL;
 
         // AI crawlers telemetry
         $stmtBots = $this->pdo->prepare(
-            'SELECT bot_name, SUM(hits) as hits
+            'SELECT bot_name, SUM(hits) as hits, MAX(last_path) as last_path
              FROM daily_ai_crawlers
              WHERE day BETWEEN ? AND ?
              GROUP BY bot_name
@@ -436,8 +436,17 @@ SQL;
             $dims[$dim] = $rows;
         }
 
+        $geoHeaderDetected = false;
+        foreach ($dims['country'] as $cr) {
+            if (($cr['label'] ?? 'UN') !== 'UN') {
+                $geoHeaderDetected = true;
+                break;
+            }
+        }
+
         return [
             'countries' => $dims['country'],
+            'geo_header_detected' => $geoHeaderDetected,
             'devices' => $dims['device_type'],
             'browsers' => $dims['browser'],
             'operating_systems' => $dims['os'],

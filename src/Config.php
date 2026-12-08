@@ -19,6 +19,7 @@ final class Config
     public readonly int $retentionDays;
     public readonly int $sessionTtlMinutes;
     public readonly string $trackingMode;
+    public readonly int $cookieTtlDays;
     public readonly int $dedupeSeconds;
     public readonly int $autoRollupProbability;
     public readonly bool $respectDnt;
@@ -42,6 +43,7 @@ final class Config
             ? $mode
             : self::MODE_PRIVACY_FIRST;
 
+        $this->cookieTtlDays = max(1, min(730, (int)($options['cookie_ttl_days'] ?? 90)));
         $this->dedupeSeconds = max(0, (int)($options['dedupe_seconds'] ?? 2));
         $this->autoRollupProbability = max(0, min(100, (int)($options['auto_rollup_probability'] ?? 2)));
         $this->respectDnt = (bool)($options['respect_dnt'] ?? false);

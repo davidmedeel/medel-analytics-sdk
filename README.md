@@ -1,33 +1,37 @@
 # Medel Analytics SDK
 
-**Zero-dependency, privacy-first, headless web analytics SDK for PHP 8.1+ powered by SQLite WAL, automatic daily roll-ups, AI traffic attribution (`ChatGPT`, `Perplexity`, `Claude`, `Gemini`), and GA4-grade e-commerce funnels.**
+**Zero-dependency, privacy-first, headless web analytics SDK for PHP 8.1+ powered by SQLite WAL, automatic daily roll-ups, AI traffic & crawler attribution (`ChatGPT`, `Perplexity`, `Claude`, `Gemini`), and GA4-grade e-commerce funnels.**
 
 Designed for developers and platforms that want full ownership of their analytics data without cookies, GDPR consent banners, heavy external scripts, or MySQL configuration. **You own the engine and raw JSON API; plug in any dashboard UI you want.**
 
 ---
 
-## Why Medel Analytics SDK?
+## Scope & Honest Comparison vs. Google Analytics 4
 
 | Capability | Medel Analytics SDK | Google Analytics 4 |
 | :--- | :--- | :--- |
 | **Setup** | 1 PHP require + single `.sqlite` file | External cloud property + tag setup |
-| **Cookies / GDPR Banner** | Optional (`privacy_first` default = **zero cookies**) | Cookie-based tracking |
-| **AI Search Attribution** | First-class (`ChatGPT`, `Perplexity`, `Claude`, `Gemini`, `Copilot`, AI crawlers) | Grouped or partial |
-| **Duplicate Visitor Protection** | Daily `(day, visitor_hash)` uniqueness + rapid double-fire dedupe | Heuristic client ID |
-| **Storage Efficiency** | Auto daily roll-ups + raw row pruning + `PRAGMA incremental_vacuum` | Cloud-managed |
-| **E-commerce Funnel & Dedupe** | Built-in (`view_item` → `add_to_cart` → `begin_checkout` → `purchase` w/ `dedupe_key`) | Event setup required |
+| **Cookies / GDPR Banner** | `privacy_first` default = **zero cookies** (no banner needed) | Cookie-based tracking |
+| **Multi-Day / Cross-Session Retention** | Optional (`tracking_mode => 'cookie'` enables multi-day tracking with consent) | Built-in |
+| **AI Search & Crawler Telemetry** | First-class (`ChatGPT`, `Perplexity`, `Claude`, `Gemini` + PHP AI crawler hook) | Grouped or invisible for non-JS bots |
+| **Webhook Conversion Attribution** | Exact (`getAttributionContext()` → Stripe/PayPal metadata → `trackEvent()`) | Measurement Protocol required |
+| **Paid Ads & Search Console** | Not connected (use alongside GA4 if running Google Ads campaigns) | Native Google Ads & GSC |
+| **Scaling Architecture** | Ideal for single VPS / dedicated server (SQLite WAL + `flock`) | Multi-region cloud |
 | **UI Lock-in** | **Headless JSON / CSV API** — build your own chart UI | Fixed GA4 UI |
+
+> **Rule of thumb:** Use **Medel Analytics SDK** as your lightweight, privacy-first, 100%-owned source of truth on single-node VPS/dedicated PHP apps. If you run heavy **Google Ads paid campaigns** or run **multiple load-balanced PHP servers**, pair it with GA4 or a shared database adapter.
 
 ---
 
 ## Key Features
 
 - **Zero External Dependencies:** Runs purely on PHP `>= 8.1` with `pdo_sqlite` and `json` (works via Composer PSR-4 or standalone `autoload.php`).
-- **True Non-Repeating Visitors:** Privacy-first daily rotating HMAC (`SHA-256(IP | UA | Host | Day | RotatingDailySalt)`) with `PRIMARY KEY (day, visitor_hash)` and sliding 30-minute session grouping. Never stores raw IPs or PII.
-- **First-Class AI & Search Attribution:** Automatically detects referrals and UTMs from **ChatGPT** (`chatgpt.com`, `utm_source=chatgpt.com`), **Perplexity**, **Claude**, **Gemini**, **Copilot**, **Google**, **Bing**, **Pinterest**, **TikTok**, **Instagram**, and more.
-- **Separate AI Crawler Telemetry:** Filters out bots (`Googlebot`, `Bingbot`, `GPTBot`, `OAI-SearchBot`, `ChatGPT-User`, `PerplexityBot`, `ClaudeBot`) from human visitor metrics while recording AI crawler hits separately.
-- **Compact Storage Forever:** Raw granular visits auto-aggregate into `daily_*` summary tables after `retention_days` (default: `90`), delete expired raw rows, and reclaim SQLite pages cleanly—keeping multi-year history in a few megabytes.
-- **GA4+ Reporting Engine:** Single-call `getFullDashboard($from, $to)` with Real-Time (5 min), Period-over-Period `%` deltas, Hourly/Daily series, Engagement Rate, Bounce Rate, Funnel drop-offs, Country/Device/Browser/OS breakdowns, and CSV export.
+- **Two Privacy Modes (`privacy_first` & `cookie`):**
+  - `privacy_first` *(default)*: Daily rotating HMAC (`SHA-256(IP | UA | Host | Day | DailySalt)`) with `PRIMARY KEY (day, visitor_hash)` — **non-repeating daily visitors, zero cookies, zero stored IPs**.
+  - `cookie` *(optional)*: Issues a first-party HttpOnly cookie (`_medel_vid`) for cross-day user retention and multi-day attribution *(requires cookie consent banner in EU/GDPR jurisdictions)*.
+- **Server-Side AI Bot Detection (`trackServerBotIfApplicable()`):** Bots like `GPTBot`, `OAI-SearchBot`, `ClaudeBot`, and `PerplexityBot` rarely execute JavaScript. Calling `trackServerBotIfApplicable()` in PHP checks only the `User-Agent` header in memory (<0.1ms), **never opens SQLite for human visitors**, and records AI crawler hits + paths separately.
+- **Webhook Conversion Attribution (`getAttributionContext()`):** Capture `visitor_hash`, `session_id`, `source`, and `channel` before redirecting to Stripe/PayPal, store them in gateway metadata, and re-inject them when the webhook confirms payment.
+- **Concurrency-Safe Roll-Ups & Vacuum:** `handleHttpBeacon()` sends the JSON response and closes the HTTP connection via `fastcgi_finish_request()` *before* running probabilistic maintenance, while `runMaintenance()` uses a non-blocking exclusive file lock (`flock`) so traffic spikes never trigger `SQLITE_BUSY`.
 
 ---
 
@@ -39,8 +43,6 @@ composer require medel/analytics-sdk
 ```
 
 ### Option B: Standalone (No Composer Required)
-Clone or copy the repository into your project and include `autoload.php`:
-
 ```php
 require_once __DIR__ . '/medel-analytics-sdk/autoload.php';
 ```
@@ -61,10 +63,17 @@ $analytics = new MedelAnalytics([
     'site_host'      => 'example.com',
     'timezone'       => 'Europe/Madrid',
     'retention_days' => 90,
+    'tracking_mode'  => 'privacy_first', // or 'cookie' (requires consent banner in EU)
 ]);
 ```
 
-### 2. Expose the Beacon Endpoint (`/api/analytics.php`)
+### 2. Capture Non-JS AI Crawlers in PHP (Zero Cost for Humans)
+Add this line at the top of your public page header/middleware:
+```php
+$analytics->trackServerBotIfApplicable();
+```
+
+### 3. Expose the Beacon Endpoint (`/api/analytics.php`)
 ```php
 <?php
 require_once __DIR__ . '/vendor/autoload.php';
@@ -73,60 +82,42 @@ $analytics = new \Medel\Analytics\MedelAnalytics([...]);
 $analytics->handleHttpBeacon();
 ```
 
-### 3. Add the Tiny JS Tracker (`< 3.5 KB`) to Your Footer
+### 4. Add the Tiny JS Tracker (`< 3.5 KB`) to Your Footer
 ```html
 <script defer src="/assets/medel-analytics.js" data-endpoint="/api/analytics.php"></script>
 ```
 
-### 4. Track E-Commerce / Conversion Events (JS or PHP)
-**Client-side (JavaScript):**
-```html
-<script>
-// Track add to cart
-MedelAnalytics.track('add_to_cart', {
-  value: 14.99,
-  currency: 'USD',
-  metadata: { product_id: 'sku-101' }
-});
-</script>
-```
-
-**Server-side (PHP Webhook / Order Confirmation with `dedupe_key`):**
+### 5. Preserve Attribution Across Payment Webhooks
 ```php
+// 1. Before redirecting customer to Stripe / PayPal:
+$ctx = $analytics->getAttributionContext();
+// Save $ctx['visitor_hash'], $ctx['session_id'], $ctx['source'], $ctx['channel'] in Stripe metadata or session
+
+// 2. Inside your Stripe / PayPal webhook (or return handler):
 $analytics->trackEvent('purchase', [
     'is_conversion' => true,
     'value'         => 29.98,
     'currency'      => 'USD',
     'dedupe_key'    => 'order:' . $orderNumber,
     'server_side'   => true,
-    'metadata'      => ['gateway' => 'stripe'],
+    'visitor_hash'  => $meta['analytics_visitor_hash'] ?? null,
+    'session_id'    => $meta['analytics_session_id'] ?? null,
+    'source'        => $meta['analytics_source'] ?? 'Direct',
+    'channel'       => $meta['analytics_channel'] ?? 'Direct',
 ]);
-```
-
-### 5. Query Data for Your Own Custom Dashboard UI
-```php
-$from = date('Y-m-d', strtotime('-29 days'));
-$to   = date('Y-m-d');
-
-$data = $analytics->getFullDashboard($from, $to);
-
-header('Content-Type: application/json');
-echo json_encode($data, JSON_PRETTY_PRINT);
 ```
 
 ---
 
 ## Documentation
 
-- [Integration Guide](docs/INTEGRATION.md) — PHP/Apache/Nginx/Cloudflare setup and e-commerce funnel instrumentation.
+- [Integration Guide](docs/INTEGRATION.md) — AI crawler hook, payment webhook attribution, GeoIP header setup (`CF-IPCountry` / `GEOIP_COUNTRY_CODE`), and cron maintenance.
 - [API Reference](docs/API_REFERENCE.md) — Full list of methods, configuration options, and JSON schemas.
-- [Privacy, Bot Filtering & Storage Roll-Ups](docs/PRIVACY_AND_STORAGE.md) — How non-repeating visitors, GDPR privacy, and SQLite compaction work under the hood.
+- [Privacy, Non-Repeating Visitors & Storage](docs/PRIVACY_AND_STORAGE.md) — `privacy_first` vs `cookie` GDPR rules, `flock` concurrency locking, and SQLite roll-ups.
 
 ---
 
 ## Running Tests
-
-Requires PHP 8.1+ with `pdo_sqlite`:
 
 ```bash
 php tests/run.php
