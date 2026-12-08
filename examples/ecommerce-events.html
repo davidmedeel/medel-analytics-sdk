@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Medel Analytics SDK — E-Commerce Event Example</title>
+</head>
+<body>
+    <button onclick="onAddToCart()">Add to Cart ($14.99)</button>
+
+    <script defer src="../assets/medel-analytics.js" data-endpoint="/api/analytics.php"></script>
+    <script>
+        document.addEventListener('DOMContentLoaded', function () {
+            if (window.MedelAnalytics) {
+                MedelAnalytics.track('view_item', {
+                    value: 14.99,
+                    currency: 'USD',
+                    metadata: { item_id: 'prod-101' }
+                });
+            }
+        });
+
+        function onAddToCart() {
+            if (window.MedelAnalytics) {
+                MedelAnalytics.track('add_to_cart', {
+                    value: 14.99,
+                    currency: 'USD',
+                    metadata: { item_id: 'prod-101', qty: 1 }
+                });
+            }
+        }
+    </script>
+</body>
+</html>
