@@ -1,6 +1,19 @@
-# Medel Analytics SDK
+<div align="center">
 
-**Zero-dependency, privacy-first, headless web analytics SDK for PHP 8.1+ powered by SQLite WAL, automatic daily roll-ups, AI traffic & crawler attribution (`ChatGPT`, `Perplexity`, `Claude`, `Gemini`), and GA4-grade e-commerce funnels.**
+# 📊 medel/analytics-sdk
+
+**Zero-dependency, privacy-first, headless web analytics SDK for PHP 8.1+.**
+
+SQLite WAL storage, automatic daily roll-ups, AI traffic & crawler attribution (`ChatGPT`, `Perplexity`, `Claude`, `Gemini`), and GA4-grade e-commerce funnels — zero cookies, zero external scripts.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![PHP](https://img.shields.io/badge/PHP-8.1%2B-777BB4.svg)](https://www.php.net/)
+[![Storage](https://img.shields.io/badge/Storage-SQLite%20WAL-003B57.svg)](#)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-10b981.svg)](#)
+
+</div>
+
+---
 
 Designed for developers and platforms that want full ownership of their analytics data without cookies, GDPR consent banners, heavy external scripts, or MySQL configuration. **You own the engine and raw JSON API; plug in any dashboard UI you want.**
 
@@ -127,4 +140,6 @@ php tests/run.php
 
 ## License
 
-MIT License — Built by [David Medel (Medel Platforms)](https://medel.es).
+## 📄 License
+
+MIT License — Built by [David Medel](https://davidmedel.es) ([Medel Platforms](https://medel.es)).
